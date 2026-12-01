@@ -22,7 +22,10 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
+	"time"
 
+	"github.com/tektoncd/pipeline/internal/artifactconfig"
 	defaultconfig "github.com/tektoncd/pipeline/pkg/apis/config"
 	"github.com/tektoncd/pipeline/pkg/apis/pipeline"
 	v1 "github.com/tektoncd/pipeline/pkg/apis/pipeline/v1"
@@ -32,6 +35,8 @@ import (
 	resolutionv1alpha1 "github.com/tektoncd/pipeline/pkg/apis/resolution/v1alpha1"
 	resolutionv1beta1 "github.com/tektoncd/pipeline/pkg/apis/resolution/v1beta1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/kubernetes"
+	kubeclient "knative.dev/pkg/client/injection/kube/client"
 	"knative.dev/pkg/configmap"
 	"knative.dev/pkg/controller"
 	"knative.dev/pkg/injection"
@@ -48,6 +53,12 @@ import (
 	"knative.dev/pkg/webhook/resourcesemantics/defaulting"
 	"knative.dev/pkg/webhook/resourcesemantics/validation"
 )
+
+// nsArtifactStorageSyncTimeout bounds how long the first lookup of a
+// namespace-level artifact storage ConfigMap waits for the cache to load. A
+// healthy cluster needs a fraction of a second. The bound is short because
+// the lookup runs inside an admission request.
+const nsArtifactStorageSyncTimeout = 3 * time.Second
 
 var types = map[schema.GroupVersionKind]resourcesemantics.GenericCRD{
 	// v1alpha1
@@ -106,6 +117,8 @@ func newValidationAdmissionController(name string) func(context.Context, configm
 		// Decorate contexts with the current state of the config.
 		store := defaultconfig.NewStore(logging.FromContext(ctx).Named("config-store"))
 		store.WatchConfigs(cmw)
+		nsArtifactStorage := newNamespaceArtifactStorageLookup(ctx, kubeclient.Get(ctx), nsArtifactStorageSyncTimeout)
+
 		return validation.NewAdmissionController(ctx,
 
 			// Name of the validation webhook, it is based on the value of the environment variable WEBHOOK_ADMISSION_CONTROLLER_NAME
@@ -120,13 +133,56 @@ func newValidationAdmissionController(name string) func(context.Context, configm
 
 			// A function that infuses the context passed to Validate/SetDefaults with custom metadata.
 			func(ctx context.Context) context.Context {
-				return store.ToContext(ctx)
+				return defaultconfig.WithNamespaceArtifactStorageLookup(store.ToContext(ctx), nsArtifactStorage)
 			},
 
 			// Whether to disallow unknown fields.
 			true,
 		)
 	}
+}
+
+// newNamespaceArtifactStorageLookup returns the function that validation uses
+// to read the namespace level of the artifact storage hierarchy. The function
+// reads a local cache that a watch keeps up to date, so validation does not
+// call the API server on every admission request.
+//
+// The watch starts with the first lookup. Validation only looks up when
+// enable-artifacts is on, so a cluster that does not use artifacts never opens
+// the watch. ctx bounds the lifetime of the watch.
+func newNamespaceArtifactStorageLookup(ctx context.Context, kubeClient kubernetes.Interface, syncTimeout time.Duration) defaultconfig.NamespaceArtifactStorageLookup {
+	nsArtifactStorage := artifactconfig.NewNamespaceCache(kubeClient)
+	var start sync.Once
+	return func(namespace string) map[string]string {
+		start.Do(func() {
+			nsArtifactStorage.Start(ctx)
+			waitForNamespaceArtifactStorage(ctx, nsArtifactStorage, syncTimeout)
+		})
+		return nsArtifactStorage.Get(namespace)
+	}
+}
+
+// waitForNamespaceArtifactStorage gives the cache a short time to load. When
+// that is not enough, lookups find no namespace level for now, so validation
+// resolves the hierarchy from the cluster level and the annotations alone. The
+// cache keeps trying in the background.
+func waitForNamespaceArtifactStorage(ctx context.Context, nsArtifactStorage *artifactconfig.NamespaceCache, timeout time.Duration) {
+	syncCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	if nsArtifactStorage.WaitForSync(syncCtx) || ctx.Err() != nil {
+		return
+	}
+
+	logger := logging.FromContext(ctx)
+	logger.Errorf("The cache of %q ConfigMaps is not in sync after %s. "+
+		"Namespace-level artifact storage settings are not applied until it is. "+
+		"The webhook needs list and watch on ConfigMaps with that name in all namespaces.",
+		defaultconfig.ArtifactStorageConfigName, timeout)
+	go func() {
+		if nsArtifactStorage.WaitForSync(ctx) {
+			logger.Infof("The cache of %q ConfigMaps is in sync now.", defaultconfig.ArtifactStorageConfigName)
+		}
+	}()
 }
 
 func newConfigValidationController(name string) func(context.Context, configmap.Watcher) *controller.Impl {

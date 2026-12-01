@@ -23,10 +23,8 @@ import (
 	"testing"
 
 	"github.com/tektoncd/pipeline/pkg/apis/config"
-	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/client-go/kubernetes/fake"
-	kubeclient "knative.dev/pkg/client/injection/kube/client"
+	"knative.dev/pkg/apis"
 )
 
 // artifactsEnabledCtx returns a context with enable-artifacts set to true.
@@ -741,36 +739,36 @@ func TestResolveArtifactStorageForValidation(t *testing.T) {
 		namespace   string
 		annotations map[string]string
 		nsCMData    map[string]string
-		useKube     bool
+		useLookup   bool
 		wantRepo    string
 		wantEnabled bool
 	}{
 		{
-			name:        "no kubeclient no annotations returns cluster config",
+			name:        "no lookup no annotations returns cluster config",
 			storage:     clusterConfig,
 			namespace:   "test-ns",
 			annotations: nil,
-			useKube:     false,
+			useLookup:   false,
 			wantRepo:    "cluster-repo",
 			wantEnabled: false,
 		},
 		{
-			name:    "no kubeclient annotation overrides oci-repository",
+			name:    "no lookup annotation overrides oci-repository",
 			storage: clusterConfig,
 			annotations: map[string]string{
 				config.ArtifactStorageOCIRepositoryAnnotation: "annotation-repo",
 			},
-			useKube:     false,
+			useLookup:   false,
 			wantRepo:    "annotation-repo",
 			wantEnabled: false,
 		},
 		{
-			name:    "no kubeclient unknown annotation is ignored",
+			name:    "no lookup unknown annotation is ignored",
 			storage: clusterConfig,
 			annotations: map[string]string{
 				"tekton.dev/something-else": "true",
 			},
-			useKube:     false,
+			useLookup:   false,
 			wantRepo:    "cluster-repo",
 			wantEnabled: false,
 		},
@@ -779,40 +777,40 @@ func TestResolveArtifactStorageForValidation(t *testing.T) {
 			storage:     nil,
 			namespace:   "test-ns",
 			annotations: nil,
-			useKube:     false,
+			useLookup:   false,
 			wantRepo:    "",
 			wantEnabled: false,
 		},
 		{
-			name:      "kubeclient with namespace configmap overrides cluster",
+			name:      "namespace configmap overrides cluster",
 			storage:   clusterConfig,
 			namespace: "test-ns",
 			nsCMData: map[string]string{
 				"oci-repository": "ns-repo",
 				"enabled":        "true",
 			},
-			useKube:     true,
+			useLookup:   true,
 			wantRepo:    "ns-repo",
 			wantEnabled: true,
 		},
 		{
-			name:        "kubeclient namespace configmap not found falls through",
+			name:        "namespace configmap not found falls through",
 			storage:     clusterConfig,
 			namespace:   "test-ns",
 			nsCMData:    nil,
-			useKube:     true,
+			useLookup:   true,
 			wantRepo:    "cluster-repo",
 			wantEnabled: false,
 		},
 		{
-			name:      "kubeclient namespace configmap not found but annotation overrides",
+			name:      "namespace configmap not found but annotation overrides",
 			storage:   clusterConfig,
 			namespace: "test-ns",
 			nsCMData:  nil,
 			annotations: map[string]string{
 				config.ArtifactStorageOCIRepositoryAnnotation: "annotation-repo",
 			},
-			useKube:     true,
+			useLookup:   true,
 			wantRepo:    "annotation-repo",
 			wantEnabled: false,
 		},
@@ -827,7 +825,7 @@ func TestResolveArtifactStorageForValidation(t *testing.T) {
 			annotations: map[string]string{
 				config.ArtifactStorageOCIRepositoryAnnotation: "annotation-repo",
 			},
-			useKube:     true,
+			useLookup:   true,
 			wantRepo:    "annotation-repo",
 			wantEnabled: true,
 		},
@@ -838,7 +836,7 @@ func TestResolveArtifactStorageForValidation(t *testing.T) {
 			nsCMData: map[string]string{
 				"enabled": "true",
 			},
-			useKube:     true,
+			useLookup:   true,
 			wantRepo:    "cluster-repo",
 			wantEnabled: true,
 		},
@@ -854,21 +852,13 @@ func TestResolveArtifactStorageForValidation(t *testing.T) {
 			}
 			ctx := config.ToContext(context.Background(), cfg)
 
-			if tt.useKube {
-				if tt.nsCMData != nil {
-					cm := &corev1.ConfigMap{
-						ObjectMeta: metav1.ObjectMeta{
-							Name:      config.ArtifactStorageConfigName,
-							Namespace: tt.namespace,
-						},
-						Data: tt.nsCMData,
+			if tt.useLookup {
+				ctx = config.WithNamespaceArtifactStorageLookup(ctx, func(namespace string) map[string]string {
+					if namespace != tt.namespace {
+						return nil
 					}
-					fakeClient := fake.NewSimpleClientset(cm)
-					ctx = context.WithValue(ctx, kubeclient.Key{}, fakeClient)
-				} else {
-					fakeClient := fake.NewSimpleClientset()
-					ctx = context.WithValue(ctx, kubeclient.Key{}, fakeClient)
-				}
+					return tt.nsCMData
+				})
 			}
 
 			resultCtx, resolveErr := resolveArtifactStorageForValidation(ctx, tt.namespace, tt.annotations)
@@ -891,6 +881,97 @@ func TestResolveArtifactStorageForValidation(t *testing.T) {
 				t.Errorf("Enabled = %v, want %v", resolved.Enabled, tt.wantEnabled)
 			}
 		})
+	}
+}
+
+func TestResolveArtifactStorageForValidation_FeatureFlagOff(t *testing.T) {
+	cfg := &config.Config{
+		FeatureFlags:    &config.FeatureFlags{EnableArtifacts: false},
+		ArtifactStorage: &config.ArtifactStorage{OCIRepository: "cluster-repo"},
+	}
+	lookups := 0
+	ctx := config.WithNamespaceArtifactStorageLookup(config.ToContext(t.Context(), cfg), func(string) map[string]string {
+		lookups++
+		return map[string]string{"oci-repository": "ns-repo"}
+	})
+
+	resultCtx, resolveErr := resolveArtifactStorageForValidation(ctx, "test-ns", nil)
+	if resolveErr != nil {
+		t.Fatalf("unexpected error: %v", resolveErr)
+	}
+	if lookups != 0 {
+		t.Errorf("namespace lookups with enable-artifacts off = %d, want 0", lookups)
+	}
+	if got := config.FromContextOrDefaults(resultCtx).ArtifactStorage.OCIRepository; got != "cluster-repo" {
+		t.Errorf("OCIRepository = %q, want the cluster value %q", got, "cluster-repo")
+	}
+}
+
+func TestResolveArtifactStorageForValidation_InvalidNamespaceConfig(t *testing.T) {
+	cfg := &config.Config{
+		FeatureFlags:    &config.FeatureFlags{EnableArtifacts: true},
+		ArtifactStorage: &config.ArtifactStorage{OCIRepository: "cluster-repo"},
+	}
+	ctx := config.WithNamespaceArtifactStorageLookup(config.ToContext(t.Context(), cfg), func(string) map[string]string {
+		return map[string]string{"enabled": "not-a-bool"}
+	})
+
+	if _, resolveErr := resolveArtifactStorageForValidation(ctx, "test-ns", nil); resolveErr == nil {
+		t.Error("expected an error for an invalid namespace ConfigMap, got none")
+	}
+}
+
+// TestValidate_NamespaceArtifactStorage checks that the namespace level of the
+// artifact storage hierarchy reaches Validate of the three kinds that resolve it.
+func TestValidate_NamespaceArtifactStorage(t *testing.T) {
+	taskSpec := TaskSpec{
+		Steps:     []Step{{Name: "build", Image: "busybox", Script: "echo hi"}},
+		Artifacts: &ArtifactDeclarations{Outputs: []ArtifactDeclaration{{Name: "image"}}},
+	}
+	pipelineSpec := PipelineSpec{Tasks: []PipelineTask{{Name: "build", TaskSpec: &EmbeddedTask{TaskSpec: taskSpec}}}}
+	meta := metav1.ObjectMeta{Name: "probe", Namespace: "team-a"}
+	objects := map[string]apis.Validatable{
+		"TaskRun":     &TaskRun{ObjectMeta: meta, Spec: TaskRunSpec{TaskSpec: &taskSpec}},
+		"PipelineRun": &PipelineRun{ObjectMeta: meta, Spec: PipelineRunSpec{PipelineSpec: &pipelineSpec}},
+		"Pipeline":    &Pipeline{ObjectMeta: meta, Spec: pipelineSpec},
+	}
+
+	// The repository is set without enabled, which validation rejects.
+	overrides := map[string]string{"oci-repository": "registry.example.com/team"}
+	wantErr := `oci-repository is set to "registry.example.com/team" but enabled is false`
+
+	tests := []struct {
+		name            string
+		namespaceWithCM string
+		wantErr         bool
+	}{
+		{name: "no ConfigMap in any namespace"},
+		{name: "ConfigMap in the namespace of the object", namespaceWithCM: "team-a", wantErr: true},
+		{name: "ConfigMap in another namespace", namespaceWithCM: "team-b"},
+	}
+	for kind, obj := range objects {
+		for _, tt := range tests {
+			t.Run(kind+"/"+tt.name, func(t *testing.T) {
+				cfg := config.FromContextOrDefaults(t.Context())
+				cfg.FeatureFlags.EnableArtifacts = true
+				ctx := config.WithNamespaceArtifactStorageLookup(config.ToContext(t.Context(), cfg), func(namespace string) map[string]string {
+					if namespace != tt.namespaceWithCM {
+						return nil
+					}
+					return overrides
+				})
+
+				err := obj.Validate(ctx)
+				switch {
+				case tt.wantErr && err == nil:
+					t.Fatalf("Validate() = nil, want an error with %q", wantErr)
+				case tt.wantErr && !strings.Contains(err.Error(), wantErr):
+					t.Errorf("Validate() = %v, want an error with %q", err, wantErr)
+				case !tt.wantErr && err != nil:
+					t.Errorf("Validate() = %v, want no error", err)
+				}
+			})
+		}
 	}
 }
 

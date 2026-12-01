@@ -17,6 +17,7 @@ limitations under the License.
 package config
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"strconv"
@@ -321,4 +322,28 @@ func ResolveArtifactStorage(base *ArtifactStorage, namespaceOverrides map[string
 	}
 
 	return resolved, nil
+}
+
+// NamespaceArtifactStorageLookup returns the data of the artifact storage
+// ConfigMap of a namespace, or nil when the namespace has none.
+type NamespaceArtifactStorageLookup func(namespace string) map[string]string
+
+type namespaceArtifactStorageLookupKey struct{}
+
+// WithNamespaceArtifactStorageLookup attaches lookup to the context. Validation
+// reads the namespace level of the artifact storage hierarchy through it, so
+// the API packages do not need a Kubernetes client.
+func WithNamespaceArtifactStorageLookup(ctx context.Context, lookup NamespaceArtifactStorageLookup) context.Context {
+	return context.WithValue(ctx, namespaceArtifactStorageLookupKey{}, lookup)
+}
+
+// NamespaceArtifactStorageOverrides returns the namespace-level artifact
+// storage overrides for namespace. It returns nil when the context carries no
+// lookup, when namespace is empty, or when the namespace has no overrides.
+func NamespaceArtifactStorageOverrides(ctx context.Context, namespace string) map[string]string {
+	lookup, ok := ctx.Value(namespaceArtifactStorageLookupKey{}).(NamespaceArtifactStorageLookup)
+	if !ok || lookup == nil || namespace == "" {
+		return nil
+	}
+	return lookup(namespace)
 }

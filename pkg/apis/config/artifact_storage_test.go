@@ -604,3 +604,72 @@ func TestResolveArtifactStorage(t *testing.T) {
 		})
 	}
 }
+
+func TestNamespaceArtifactStorageOverrides(t *testing.T) {
+	teamA := map[string]string{"oci-repository": "ns-repo"}
+	var lookedUp []string
+	lookup := func(namespace string) map[string]string {
+		lookedUp = append(lookedUp, namespace)
+		if namespace == "team-a" {
+			return teamA
+		}
+		return nil
+	}
+
+	tests := []struct {
+		name string
+		// attach says whether the context carries a lookup at all.
+		attach       bool
+		lookup       NamespaceArtifactStorageLookup
+		namespace    string
+		want         map[string]string
+		wantLookedUp []string
+	}{
+		{
+			name:      "context without a lookup",
+			namespace: "team-a",
+		},
+		{
+			name:      "nil lookup",
+			attach:    true,
+			namespace: "team-a",
+		},
+		{
+			name:         "namespace with overrides",
+			attach:       true,
+			lookup:       lookup,
+			namespace:    "team-a",
+			want:         teamA,
+			wantLookedUp: []string{"team-a"},
+		},
+		{
+			name:         "namespace without overrides",
+			attach:       true,
+			lookup:       lookup,
+			namespace:    "team-b",
+			wantLookedUp: []string{"team-b"},
+		},
+		{
+			name:   "empty namespace is not looked up",
+			attach: true,
+			lookup: lookup,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			lookedUp = nil
+			ctx := t.Context()
+			if tt.attach {
+				ctx = WithNamespaceArtifactStorageLookup(ctx, tt.lookup)
+			}
+
+			got := NamespaceArtifactStorageOverrides(ctx, tt.namespace)
+			if d := cmp.Diff(tt.want, got); d != "" {
+				t.Errorf("NamespaceArtifactStorageOverrides() (-want +got):\n%s", d)
+			}
+			if d := cmp.Diff(tt.wantLookedUp, lookedUp); d != "" {
+				t.Errorf("namespaces looked up (-want +got):\n%s", d)
+			}
+		})
+	}
+}

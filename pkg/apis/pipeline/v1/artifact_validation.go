@@ -24,11 +24,8 @@ import (
 	"strings"
 
 	"github.com/tektoncd/pipeline/pkg/apis/config"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
-	"k8s.io/client-go/kubernetes"
 	"knative.dev/pkg/apis"
-	kubeclient "knative.dev/pkg/client/injection/kube/client"
 )
 
 // stepArtifactValuePattern matches $(steps.<step>.artifacts.<name>)
@@ -59,10 +56,11 @@ func validateArtifactName(name, fieldPath string) *apis.FieldError {
 }
 
 // resolveArtifactStorageForValidation resolves the 4-level artifact storage
-// hierarchy and returns a context with the resolved config. When a KubeClient
-// is available (webhook admission), it reads the namespace ConfigMap. The
-// annotations from the object (Pipeline/PipelineRun/TaskRun) are merged
-// as the highest-priority overrides.
+// hierarchy and returns a context with the resolved config. The namespace
+// level comes from the lookup that the webhook attaches to the context with
+// config.WithNamespaceArtifactStorageLookup. The lookup reads a local cache,
+// so no API call is made here. The annotations from the object
+// (Pipeline/PipelineRun/TaskRun) are merged as the highest-priority overrides.
 func resolveArtifactStorageForValidation(ctx context.Context, namespace string, annotations map[string]string) (context.Context, *apis.FieldError) {
 	cfg := config.FromContextOrDefaults(ctx)
 	if cfg == nil || cfg.ArtifactStorage == nil {
@@ -73,13 +71,7 @@ func resolveArtifactStorageForValidation(ctx context.Context, namespace string, 
 		return ctx, nil
 	}
 
-	var nsOverrides map[string]string
-	if kc, ok := ctx.Value(kubeclient.Key{}).(kubernetes.Interface); ok && kc != nil && namespace != "" {
-		cm, err := kc.CoreV1().ConfigMaps(namespace).Get(ctx, config.ArtifactStorageConfigName, metav1.GetOptions{})
-		if err == nil {
-			nsOverrides = cm.Data
-		}
-	}
+	nsOverrides := config.NamespaceArtifactStorageOverrides(ctx, namespace)
 
 	resolved, err := config.ResolveArtifactStorage(cfg.ArtifactStorage, nsOverrides, annotations)
 	if err != nil {
